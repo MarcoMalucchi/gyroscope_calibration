@@ -1,24 +1,9 @@
-name: base
+name: gyro_cal
 channels:
   - defaults
 dependencies:
-  - _anaconda_depends
-  - python=3.11
-  - setuptools
-  - pip
-  - wheel
-  - anaconda-anon-usage
-  - anaconda-catalogs
-  - anaconda-client
-  - anaconda-project
-  - anaconda-navigator
-  - conda[version='>=23.7']
-  - conda-build
-  - conda-content-trust
-  - conda-libmamba-solver
-  - conda-pack
-  - conda-package-handling
-  - conda-package-streaming
-  - conda-token
-  - conda-verify
-prefix: /home/marco/anaconda3
+  - python=3.12
+  - matplotlib
+  - bleak
+  - numpy
+prefix: /home/marco/anaconda3/envs/gyro_cal
