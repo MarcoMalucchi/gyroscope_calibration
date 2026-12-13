@@ -8,8 +8,9 @@ class Frame:
     Frame layout
     ------------
     Bytes 0-7    : ASCII frame type, padded with zero bytes.
-    Bytes 8-11   : Unsigned 32-bit sequence number or counter.
-    Bytes 12-19  : Unsigned 64-bit timestamp or counter.
+    Bytes 8-11   : EDGE sequence number, END detected-edge count,
+                   SUMMARY lost-edge count, or zero for BEGIN.
+    Bytes 12-19  : BEGIN/EDGE/END timestamp, or SUMMARY BLE counter.
     Byte 20      : Edge level, or zero for other frame types.
     Bytes 21-24  : Unsigned 32-bit acquisition ID.
     Bytes 25-26  : Unsigned 16-bit CRC.
@@ -250,10 +251,10 @@ class Frame:
             f"acquisition_id={self.acquisition_id}",
         ]
 
-        if self.fram_type == "SUMMARY":
+        if self.frame_type == "SUMMARY":
             fields.extend([
                 f"lost edges={self.lost_edges}",
-                f"ble_unsent{self.ble_unsent}",
+                f"ble_unsent={self.ble_unsent}",
             ])
         else:
             fields.append(f"timestamp_us={self.timestamp_us}")
@@ -269,5 +270,117 @@ class Frame:
 
         return f"Frame({', '.join(fields)})"
 
+'''
+The decoder is implemented as a class because it needs to retain state between calls.
+In our firmware, a complete binary frame contains 27 bytes, while each BLE notification carries at most 20 bytes.
+A notification therefore may contain only part of a frame.
+
+The decoder instance stores incoming bytes in a persistent buffer.
+Each call to its feed() method appends the newly received bytes, extracts and decodes all complete records available
+and retains any incomplete bytes for the next call.
+
+The method returns the decoded records. Using an ordinary function would also be possible,
+but the caller would need to maintain and pass the buffer and diagnostic counters explicitly.
+
+The advantage is encapsulating the persistent state, rather than a capability exclusive to classes
+
+An ordinary function can retain continuity if its caller maintains the buffer and passes it back in.
+The class simply keeps that remembered information attached to one object
+'''
 class StreamDecoder:
-    pass
+
+    MAX_FOOTER_BYTES = 256
+
+    def __init__(self):
+        '''
+        Creates an empty buffer for each decoder instance created
+        '''
+        # NOTE: the underscore is a convenction indicating an internal attribute
+        self._buffer = bytearray()
+        self.discarded_bytes = 0
+
+    def feed(self, new_bytes: bytes) -> tuple[list[Frame], dict | None]:
+        self._buffer.extend(new_bytes)
+
+        frames = []
+        footer = None
+        cursor = 0
+
+        while cursor <  len(self._buffer):
+
+            if self._buffer[cursor] == ord("{"):
+                newline_position = self._buffer.find(b"\n", cursor)
+
+                if newline_position == -1:
+                    footer_length = len(self._buffer) - cursor
+                    # The footer is incomplete, then it is preserved for the next call
+                else:
+                    footer_length = newline_position - cursor
+
+                # Then let's check the length of the detected footer to disregard corrupeted bytes
+                if footer_length > self.MAX_FOOTER_BYTES:
+                    cursor +=1
+                    self.discarded_bytes +=1
+                    continue
+
+                if newline_position == -1:
+                    # Here is handled the case: within the limit, but imcomplete, wait for new bytes to arrive
+                    break
+
+                footer_bytes = bytes(self._buffer[cursor:newline_position])
+
+                # json footer content validation
+                try:
+                    candidate_footer = json.loads(footer_bytes)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    # This branch handle invalide footer
+                    cursor +=1
+                    self.discarded_bytes +=1
+                    continue
+
+                # And now the check of the actual structure of the received footer
+                valid_footer = (
+                    isinstance(candidate_footer, dict)    # checks that the output of json.loads is actually a dictionary
+                    and isinstance(candidate_footer.get("stop_reason"), str)
+                    and type(candidate_footer.get("sd_healthy")) is bool
+                    and type(candidate_footer.get("ble_unconfirmed")) is int
+                    and candidate_footer["ble_unconfirmed"] >= 0
+                )
+
+                if not valid_footer:
+                    cursor +=1
+                    self.discarded_bytes +=1
+                    continue
+
+                # After the succeed of the two checks
+                footer = candidate_footer
+                
+                #print("Validated footer: ", footer) 
+
+                cursor = newline_position + 1 # to move after the footer
+                
+            else:
+
+                if len(self._buffer) - cursor < Frame.FRAME_SIZE:
+                    #  Preserve the incomplete binary frame for the next call
+                    break
+
+                stop = cursor + Frame.FRAME_SIZE
+
+                complete_frame = bytes(self._buffer[cursor:stop])
+
+                try:
+                    frame = Frame(complete_frame)
+                except ValueError:
+                    cursor +=1
+                    self.discarded_bytes +=1
+                else:
+                    frames.append(frame)
+                    cursor = stop
+
+        del self._buffer[:cursor]   # Remove everything read during this call
+        #NOTE: the cursor can be local to each call since the consumed prefix
+        # is removed before returning. So the next call always starts reading
+        # the buffer starting from zero
+
+        return frames, footer
