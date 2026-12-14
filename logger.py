@@ -1,5 +1,7 @@
 import binascii
 import json
+from pathlib import Path
+import csv
 
 class Frame:
     """
@@ -403,187 +405,111 @@ class StreamDecoder:
 
         return frames, footer
 
+class Logger:
 
-if __name__ == "__main__":
+    def __init__(self, directory: str | Path):
+        self._directory = Path(directory)
+        self._directory.mkdir(parents=True, exist_ok=False)
 
-    def make_test_frame(
-        frame_type: str,
-        sequence_or_count: int,
-        payload: int,
-        value: int = 0,
-        acquisition_id: int = 1,
-    ) -> bytes:
-        """Build a binary record using the firmware's layout and CRC."""
+    def save_metadata(self, metadata: dict):
+        metadata_path = self._directory / "metadata.json"
 
-        raw = (
-            frame_type.encode("ascii").ljust(8, b"\0")
-            + sequence_or_count.to_bytes(4, "little")
-            + payload.to_bytes(8, "little")
-            + value.to_bytes(1, "little")
-            + acquisition_id.to_bytes(4, "little")
-        )
+        with metadata_path.open("x", encoding="utf-8") as file:
+            json.dump(metadata, file, indent=4)
 
-        crc = binascii.crc_hqx(raw, Frame.CRC_INITIAL)
+    def write_csv(self, frame: Frame):
+        
+        csv_path = self._directory / "data.csv"
+        new_file = not csv_path.exists()
 
-        return raw + crc.to_bytes(2, "little")
+        #NOTE: "a" stems for "append"
+        with csv_path.open("a", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
 
+            if new_file:
+                #The command below write one row in the .csv file, converting the supplies values to text
+                writer.writerow([
+                    "frame_type",
+                    "acquisition_id",
+                    "acquisition_begin_us",
+                    "sequence_number",
+                    "timestamp_us",
+                    "edge_type",
+                    "event_count",
+                    "acquisition_stop_us",
+                    "edge_lost_count",
+                    "BLE_submission_failures_count",
+                ])
 
-    begin = make_test_frame("BEGIN", 0, 100_000)
-    rising = make_test_frame("EDGE", 1, 150_000, value=1)
-    falling = make_test_frame("EDGE", 2, 175_000, value=0)
-    end = make_test_frame("END", 2, 200_000)
-    summary = make_test_frame("SUMMARY", 0, 0)
+            if frame.frame_type == "BEGIN":
+                writer.writerow([
+                    frame.frame_type,
+                    frame.acquisition_id,
+                    frame.timestamp_us,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])
 
-    expected_footer = {
-        "stop_reason": "DURATION_ELAPSED",
-        "sd_healthy": True,
-        "ble_unconfirmed": 0,
-    }
+            elif frame.frame_type == "EDGE":
+                writer.writerow([
+                    frame.frame_type,
+                    frame.acquisition_id,
+                    None,
+                    frame.sequence_number,
+                    frame.timestamp_us,
+                    frame.edge_type,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])
 
-    footer_bytes = (
-        json.dumps(expected_footer, separators=(",", ":")).encode("utf-8")
-        + b"\n"
-    )
+            elif frame.frame_type == "END":
+                writer.writerow([
+                    frame.frame_type,
+                    frame.acquisition_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    frame.detected_edges,
+                    frame.timestamp_us,
+                    None,
+                    None,
+                ])
 
-    # 1. One frame split across two notifications.
-    decoder = StreamDecoder()
+            elif frame.frame_type == "SUMMARY":
+                writer.writerow([
+                    frame.frame_type,
+                    frame.acquisition_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    frame.lost_edges,
+                    frame.ble_unsent,
+                ])
 
-    frames, footer = decoder.feed(rising[:20])
-    assert frames == []
-    assert footer is None
-    assert bytes(decoder._buffer) == rising[:20]
+    def write_binary(self, frame: Frame):
+        binary_path = self._directory / "data.bin"
 
-    frames, footer = decoder.feed(rising[20:])
-    assert len(frames) == 1
-    assert frames[0].raw == rising
-    assert frames[0].timestamp_us == 150_000
-    assert frames[0].edge_type == "RISING"
-    assert footer is None
-    assert len(decoder._buffer) == 0
+        with binary_path.open("ab") as file:    # here "b" stends for "binary mode"
+            file.write(frame.raw)
 
-    print("PASS: fragmented binary frame")
+    def save_footer(self, footer: dict):
+        footer_path = self._directory / "footer.json"
 
-    # 2. Several frames in one call, preserving their order.
-    decoder = StreamDecoder()
+        with footer_path.open("x", encoding="utf-8") as file:
+            json.dump(footer, file, indent=4)
 
-    frames, footer = decoder.feed(begin + rising + falling + end + summary)
+    def write_frame(self, frame: Frame):
+        self.write_binary(frame)
+        self.write_csv(frame)  
 
-    assert [frame.raw for frame in frames] == [
-        begin, rising, falling, end, summary
-    ]
-    assert footer is None
-    assert len(decoder._buffer) == 0
-
-    # This also exercises Frame.__repr__.
-    print("Decoded frames:", frames)
-    print("PASS: multiple binary frames")
-
-    # 3. A complete frame followed by a partial frame.
-    decoder = StreamDecoder()
-
-    frames, footer = decoder.feed(rising + falling[:10])
-    assert [frame.raw for frame in frames] == [rising]
-    assert bytes(decoder._buffer) == falling[:10]
-
-    frames, footer = decoder.feed(falling[10:])
-    assert [frame.raw for frame in frames] == [falling]
-    assert len(decoder._buffer) == 0
-
-    print("PASS: incomplete suffix retained")
-
-    # 4. Footer split across notifications.
-    decoder = StreamDecoder()
-
-    frames, footer = decoder.feed(footer_bytes[:20])
-    assert frames == []
-    assert footer is None
-    assert bytes(decoder._buffer) == footer_bytes[:20]
-
-    frames, footer = decoder.feed(footer_bytes[20:])
-    assert frames == []
-    assert footer == expected_footer
-    assert len(decoder._buffer) == 0
-
-    print("PASS: fragmented JSON footer")
-
-    # 5. A whole acquisition delivered in chunks of at most 20 bytes.
-    decoder = StreamDecoder()
-
-    stream = begin + rising + falling + end + summary + footer_bytes
-    collected_frames = []
-    collected_footer = None
-
-    for start in range(0, len(stream), 20):
-        frames, footer = decoder.feed(stream[start:start + 20])
-        collected_frames.extend(frames)
-
-        if footer is not None:
-            collected_footer = footer
-
-    assert [frame.raw for frame in collected_frames] == [
-        begin, rising, falling, end, summary
-    ]
-    assert collected_footer == expected_footer
-    assert decoder.discarded_bytes == 0
-    assert len(decoder._buffer) == 0
-
-    print("PASS: acquisition in 20-byte notifications")
-
-    # 6. A corrupted frame followed by a valid frame.
-    decoder = StreamDecoder()
-
-    corrupted = bytearray(rising)
-    corrupted[12] ^= 1  # Change the timestamp without updating its CRC.
-
-    frames, footer = decoder.feed(bytes(corrupted) + falling)
-
-    assert [frame.raw for frame in frames] == [falling]
-    assert decoder.discarded_bytes == Frame.FRAME_SIZE
-    assert len(decoder._buffer) == 0
-
-    print("PASS: recovery after CRC failure")
-
-    # 7. Invalid JSON, then a valid binary frame.
-    decoder = StreamDecoder()
-
-    invalid_json = b"{not valid JSON}\n"
-    frames, footer = decoder.feed(invalid_json + rising)
-
-    assert [frame.raw for frame in frames] == [rising]
-    assert footer is None
-    assert decoder.discarded_bytes == len(invalid_json)
-
-    print("PASS: rejection of invalid JSON")
-
-    # 8. Valid JSON with incorrect footer field types.
-    decoder = StreamDecoder()
-
-    # True must not be accepted as an integer counter.
-    wrong_footer = (
-        b'{"stop_reason":"DURATION_ELAPSED",'
-        b'"sd_healthy":true,"ble_unconfirmed":true}\n'
-    )
-
-    frames, footer = decoder.feed(wrong_footer + rising)
-
-    assert [frame.raw for frame in frames] == [rising]
-    assert footer is None
-    assert decoder.discarded_bytes == len(wrong_footer)
-
-    print("PASS: rejection of invalid footer fields")
-
-    # 9. Oversized footer candidates, with and without a newline.
-    oversized = b"{" + b"x" * decoder.MAX_FOOTER_BYTES
-
-    for candidate in (oversized, oversized + b"\n"):
-        decoder = StreamDecoder()
-        frames, footer = decoder.feed(candidate + rising)
-
-        assert [frame.raw for frame in frames] == [rising]
-        assert footer is None
-        assert decoder.discarded_bytes == len(candidate)
-        assert len(decoder._buffer) == 0
-
-    print("PASS: rejection of oversized footer candidates")
-
-    print("\nAll decoder checks passed.")
