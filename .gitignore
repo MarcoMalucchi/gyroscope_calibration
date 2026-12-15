@@ -4,3 +4,4 @@ __pycache__/
 data/
 firmware/LED_test
 firmware/prova_waveshare
+.vscode/
