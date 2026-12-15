@@ -287,7 +287,9 @@ but the caller would need to maintain and pass the buffer and diagnostic counter
 The advantage is encapsulating the persistent state, rather than a capability exclusive to classes
 
 An ordinary function can retain continuity if its caller maintains the buffer and passes it back in.
-The class simply keeps that remembered information attached to one object
+The class simply keeps that remembered information attached to one object: the methods of the class act on the object itself (i.e. self), then this means that
+multiple calls of the same method on the same object add their effect on the object itself. This feature turns out to be particularly usefull for object which 
+has to perform iterative operations on the same variable.
 '''
 class StreamDecoder:
 
